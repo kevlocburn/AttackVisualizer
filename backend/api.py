@@ -7,6 +7,7 @@ import os
 from dotenv import load_dotenv
 from fastapi.middleware.cors import CORSMiddleware
 import asyncio
+from contextlib import asynccontextmanager
 
 # Load environment variables from .env
 load_dotenv()
@@ -23,8 +24,81 @@ DB_CONFIG = {
 # Create a connection pool (adjust minconn and maxconn as needed)
 db_pool = pool.ThreadedConnectionPool(minconn=1, maxconn=10, **DB_CONFIG)
 
+# Last 100 attacks, at most 2 per city. Ranking only the newest rows (via idx_timestamp)
+# keeps this ~100x cheaper than ranking the whole table, which grows every day.
+MAP_LOGS_QUERY = """
+    WITH recent AS (
+        SELECT ip_address, timestamp, port, city, region, country, latitude, longitude
+        FROM failed_logins
+        WHERE city IS NOT NULL
+        ORDER BY timestamp DESC
+        LIMIT 5000
+    ),
+    ranked AS (
+        SELECT *, ROW_NUMBER() OVER (PARTITION BY city ORDER BY timestamp DESC) AS rank
+        FROM recent
+    )
+    SELECT ip_address, timestamp, port, city, region, country, latitude, longitude
+    FROM ranked
+    WHERE rank <= 2
+    ORDER BY timestamp DESC
+    LIMIT 100;
+"""
+
+MAP_POLL_SECONDS = 5
+SEND_TIMEOUT_SECONDS = 5
+
+
+def fetch_map_logs() -> List[dict]:
+    """Run MAP_LOGS_QUERY (blocking: call it from a thread in async code)."""
+    conn = db_pool.getconn()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(MAP_LOGS_QUERY)
+            rows = cursor.fetchall()
+        return [
+            {
+                "ip_address": row[0],
+                "timestamp": row[1].strftime("%Y-%m-%d %H:%M:%S"),
+                "port": row[2],
+                "city": row[3],
+                "region": row[4],
+                "country": row[5],
+                "latitude": row[6],
+                "longitude": row[7],
+            }
+            for row in rows
+        ]
+    finally:
+        db_pool.putconn(conn)
+
+
+async def broadcast_map_logs():
+    """One loop for all WebSocket clients: query only while someone is connected and
+    push only when there is something new. Never one query loop per client."""
+    last_sent = None
+    while True:
+        if manager.active_connections:
+            try:
+                logs = await asyncio.to_thread(fetch_map_logs)
+                if logs and logs[0]["timestamp"] != last_sent:
+                    manager.latest = {"type": "logs", "data": logs}
+                    last_sent = logs[0]["timestamp"]
+                    await manager.send_data(manager.latest)
+            except Exception as e:
+                print(f"Map log broadcast error: {e}")
+        await asyncio.sleep(MAP_POLL_SECONDS)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    task = asyncio.create_task(broadcast_map_logs())
+    yield
+    task.cancel()
+
+
 # FastAPI instance
-app = FastAPI()
+app = FastAPI(lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -55,6 +129,7 @@ class AttackLog(BaseModel):
 class ConnectionManager:
     def __init__(self):
         self.active_connections: List[WebSocket] = []
+        self.latest: Optional[dict] = None  # last payload broadcast, sent to new clients
 
     async def connect(self, websocket: WebSocket):
         await websocket.accept()
@@ -66,11 +141,11 @@ class ConnectionManager:
 
     async def send_data(self, data: dict):
         to_remove = []
-        for connection in self.active_connections:
+        for connection in list(self.active_connections):
             try:
-                await connection.send_json(data)
+                await asyncio.wait_for(connection.send_json(data), SEND_TIMEOUT_SECONDS)
             except Exception as e:
-                print(f"Error sending data to client: {e}")
+                print(f"Error sending data to client: {e!r}")
                 to_remove.append(connection)
         # Remove disconnected clients
         for connection in to_remove:
@@ -118,50 +193,10 @@ def read_logs():
 @app.get("/maplogs/", response_model=List[AttackLog])
 def read_map_logs():
     """Fetch last 100 logs with max 2 repeating cities."""
-    conn = db_pool.getconn()
     try:
-        cursor = conn.cursor()
-        cursor.execute("""
-            WITH ranked_entries AS (
-                SELECT 
-                    ip_address, 
-                    timestamp, 
-                    port, 
-                    city, 
-                    region, 
-                    country, 
-                    latitude, 
-                    longitude,
-                    ROW_NUMBER() OVER (PARTITION BY city ORDER BY timestamp DESC) AS rank
-                FROM failed_logins
-                WHERE city IS NOT NULL
-            )
-            SELECT ip_address, timestamp, port, city, region, country, latitude, longitude
-            FROM ranked_entries
-            WHERE rank <= 2
-            ORDER BY timestamp DESC
-            LIMIT 100;
-        """)
-        rows = cursor.fetchall()
-        maplogs = [
-            AttackLog(
-                ip_address=row[0],
-                timestamp=row[1].strftime("%Y-%m-%d %H:%M:%S"),
-                port=row[2],
-                city=row[3],
-                region=row[4],
-                country=row[5],
-                latitude=row[6],
-                longitude=row[7],
-            )
-            for row in rows
-        ]
-        cursor.close()
-        return maplogs
+        return [AttackLog(**log) for log in fetch_map_logs()]
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error fetching map logs: {e}")
-    finally:
-        db_pool.putconn(conn)
 
 @app.get("/charts/top-countries/")
 def top_attack_sources(limit: int = 10):
@@ -271,65 +306,19 @@ def create_log(log: AttackLog):
 @app.websocket("/ws/maplogs")
 async def websocket_endpoint(websocket: WebSocket):
     """
-    WebSocket endpoint to send real-time log data.
+    WebSocket endpoint for real-time map logs. Data comes from broadcast_map_logs();
+    this handler only registers the client and waits for it to go away.
     """
     await manager.connect(websocket)
-    last_sent_timestamp = None  # Track the timestamp of the last sent log
-
     try:
+        if manager.latest:
+            await websocket.send_json(manager.latest)
+        # Clients never send anything; this just notices the disconnect.
         while True:
-            try:
-                conn = db_pool.getconn()
-                try:
-                    cursor = conn.cursor()
-                    cursor.execute("""
-                        WITH ranked_entries AS (
-                            SELECT 
-                                ip_address, 
-                                timestamp, 
-                                port, 
-                                city, 
-                                region, 
-                                country, 
-                                latitude, 
-                                longitude,
-                                ROW_NUMBER() OVER (PARTITION BY city ORDER BY timestamp DESC) AS rank
-                            FROM failed_logins
-                            WHERE city IS NOT NULL
-                        )
-                        SELECT ip_address, timestamp, port, city, region, country, latitude, longitude
-                        FROM ranked_entries
-                        WHERE rank <= 2
-                        ORDER BY timestamp DESC
-                        LIMIT 100;
-                    """)
-                    rows = cursor.fetchall()
-                    logs = [
-                        {
-                            "ip_address": row[0],
-                            "timestamp": row[1].strftime("%Y-%m-%d %H:%M:%S"),
-                            "port": row[2],
-                            "city": row[3],
-                            "region": row[4],
-                            "country": row[5],
-                            "latitude": row[6],
-                            "longitude": row[7],
-                        }
-                        for row in rows
-                    ]
-                    cursor.close()
-                finally:
-                    db_pool.putconn(conn)
-
-                # Send only new logs based on timestamp
-                if logs and (last_sent_timestamp is None or logs[0]["timestamp"] > last_sent_timestamp):
-                    await manager.send_data({"type": "logs", "data": logs})
-                    last_sent_timestamp = logs[0]["timestamp"]
-
-            except Exception as db_error:
-                print(f"Database error: {db_error}")
-
-            await asyncio.sleep(5)  # Update every 5 seconds
+            await websocket.receive_text()
     except WebSocketDisconnect:
-        print(f"WebSocket disconnected: {websocket.client}")
+        pass
+    except Exception as e:
+        print(f"WebSocket error from {websocket.client}: {e!r}")
+    finally:
         manager.disconnect(websocket)
