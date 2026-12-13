@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 from typing import List, Optional
 import psycopg2
@@ -7,6 +7,8 @@ import os
 from dotenv import load_dotenv
 from fastapi.middleware.cors import CORSMiddleware
 import asyncio
+import threading
+import time
 from contextlib import asynccontextmanager
 
 # Load environment variables from .env
@@ -158,19 +160,56 @@ def read_root():
     """Root endpoint."""
     return {"message": "Welcome to the Server Attack Map API"}
 
-@app.get("/logs/", response_model=List[AttackLog])
-def read_logs():
-    """Fetch all logs from the database."""
+# The scraper adds rows every 10 minutes, so the whole-table aggregates below can be
+# cached instead of recomputed per request (the homepage polls the count every 30s per
+# open tab; each chart query takes ~0.5-1s on the 1-CPU droplet).
+COUNT_TTL_SECONDS = 60
+CHART_TTL_SECONDS = 300
+
+_cache: dict = {}
+_cache_lock = threading.Lock()
+
+
+def cached(key, ttl: float, compute):
+    """Return compute()'s value, reusing it for ttl seconds. Only one refresh runs at a
+    time, so a burst of requests on a cold cache runs the query once, not once each.
+    Errors are not cached."""
+    hit = _cache.get(key)
+    if hit and time.monotonic() - hit[0] < ttl:
+        return hit[1]
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit and time.monotonic() - hit[0] < ttl:
+            return hit[1]
+        value = compute()
+        _cache[key] = (time.monotonic(), value)
+        return value
+
+
+def query_all(sql: str, params=None) -> list:
     conn = db_pool.getconn()
     try:
-        cursor = conn.cursor()
-        cursor.execute("""
+        with conn.cursor() as cursor:
+            cursor.execute(sql, params)
+            return cursor.fetchall()
+    finally:
+        db_pool.putconn(conn)
+
+
+@app.get("/logs/", response_model=List[AttackLog])
+def read_logs(
+    limit: int = Query(100, ge=1, le=1000),
+    offset: int = Query(0, ge=0, le=10000),
+):
+    """Fetch the newest logs, a page at a time (it used to return the whole table)."""
+    try:
+        rows = query_all("""
             SELECT ip_address, timestamp, port, city, region, country, latitude, longitude
             FROM failed_logins
-            ORDER BY timestamp DESC;
-        """)
-        rows = cursor.fetchall()
-        logs = [
+            ORDER BY timestamp DESC
+            LIMIT %s OFFSET %s;
+        """, (limit, offset))
+        return [
             AttackLog(
                 ip_address=row[0],
                 timestamp=row[1].strftime("%Y-%m-%d %H:%M:%S"),
@@ -183,12 +222,8 @@ def read_logs():
             )
             for row in rows
         ]
-        cursor.close()
-        return logs
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error fetching logs: {e}")
-    finally:
-        db_pool.putconn(conn)
 
 @app.get("/maplogs/", response_model=List[AttackLog])
 def read_map_logs():
@@ -199,82 +234,65 @@ def read_map_logs():
         raise HTTPException(status_code=500, detail=f"Error fetching map logs: {e}")
 
 @app.get("/charts/top-countries/")
-def top_attack_sources(limit: int = 10):
+def top_attack_sources(limit: int = Query(10, ge=1, le=50)):
     """Fetch top attack sources by country."""
-    conn = db_pool.getconn()
-    try:
-        cursor = conn.cursor()
-        cursor.execute("""
+    def compute():
+        rows = query_all("""
             SELECT country, COUNT(*) AS count
             FROM failed_logins
             GROUP BY country
             ORDER BY count DESC
             LIMIT %s;
         """, (limit,))
-        rows = cursor.fetchall()
-        cursor.close()
         return [{"country": row[0] or "Unknown", "count": row[1]} for row in rows]
+    try:
+        return cached(("top-countries", limit), CHART_TTL_SECONDS, compute)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error fetching top attack sources: {e}")
-    finally:
-        db_pool.putconn(conn)
 
 @app.get("/charts/attack-trends/")
 def attack_trends():
     """Fetch attack trends over time."""
-    conn = db_pool.getconn()
-    try:
-        cursor = conn.cursor()
-        cursor.execute("""
+    def compute():
+        rows = query_all("""
             SELECT DATE(timestamp) AS attack_date, COUNT(*) AS count
             FROM failed_logins
             GROUP BY attack_date
             ORDER BY attack_date;
         """)
-        rows = cursor.fetchall()
-        cursor.close()
         return [{"date": str(row[0]), "count": row[1]} for row in rows]
+    try:
+        return cached("attack-trends", CHART_TTL_SECONDS, compute)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error fetching attack trends: {e}")
-    finally:
-        db_pool.putconn(conn)
 
 @app.get("/charts/time-of-day/")
 def attack_distribution_by_time():
     """Fetch attack distribution by time of day."""
-    conn = db_pool.getconn()
-    try:
-        cursor = conn.cursor()
-        cursor.execute("""
+    def compute():
+        rows = query_all("""
             SELECT EXTRACT(HOUR FROM timestamp) AS hour, COUNT(*) AS count
             FROM failed_logins
             GROUP BY hour
             ORDER BY hour;
         """)
-        rows = cursor.fetchall()
-        cursor.close()
         # Fill missing hours with 0 counts
         hour_data = {int(row[0]): row[1] for row in rows}
         return [{"hour": f"{hour}:00 - {hour + 1}:00", "count": hour_data.get(hour, 0)} for hour in range(24)]
+    try:
+        return cached("time-of-day", CHART_TTL_SECONDS, compute)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error fetching time of day distribution: {e}")
-    finally:
-        db_pool.putconn(conn)
 
 @app.get("/logs/count/")
 def get_log_count():
     """Get the total number of log entries."""
-    conn = db_pool.getconn()
+    def compute():
+        return {"count": query_all("SELECT COUNT(*) FROM failed_logins;")[0][0]}
     try:
-        cursor = conn.cursor()
-        cursor.execute("SELECT COUNT(*) FROM failed_logins;")
-        count = cursor.fetchone()[0]
-        cursor.close()
-        return {"count": count}
+        return cached("count", COUNT_TTL_SECONDS, compute)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error fetching log count: {e}")
-    finally:
-        db_pool.putconn(conn)
 
 @app.post("/logs/")
 def create_log(log: AttackLog):
